@@ -1,8 +1,8 @@
-fastapi
-uvicorn
-langchain-core
-langchain-groq
-pydantic
-python-dotenv
-PyPDF2
-python-multipart
+fastapi>=0.115,<1
+uvicorn>=0.32,<1
+langchain-core>=0.3,<2
+langchain-groq>=0.2,<2
+pydantic>=2.9,<3
+python-dotenv>=1,<2
+pypdf>=5,<7
+python-multipart>=0.0.12,<1

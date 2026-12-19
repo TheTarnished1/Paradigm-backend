@@ -1,92 +1,62 @@
+# Oris Study App API
 
+FastAPI backend for the Oris Study App. Handles adaptive tutoring chat, PDF/text/Markdown note extraction with page-indexed chunks, and structured study-deck compilation via Groq (`openai/gpt-oss-20b` by default).
 
-CI Engine: Custom Slack Teammate
+The same app contract is deployed at `api/index.py` in `paradigm-frontend` for Vercel serverless hosting.
 
-A customizable AI agent for Slack that uses RAG (Retrieval-Augmented Generation) to answer questions based on your specific business documents.
+## Endpoints
 
-![Project Status](https://img.shields.io/badge/Status-Active-success)
-![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
-![AI Model](https://img.shields.io/badge/AI-Llama%203.3-purple)
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/health` | Service status, active model, and whether `GROQ_API_KEY` is configured |
+| `POST` | `/api/chat` | Structured tutor chat, passage explanation, quiz generation, and quiz grading with preset directives, grounding chunks, and optional course actions |
+| `POST` | `/api/upload` | Extracts normalized text and grounded chunks from `.pdf`, `.txt`, or `.md` files (4 MB max, truncated to 30,000 chars) |
+| `POST` | `/api/notes/compile` | Compiles raw study notes into structured topics (concept, formulas, exam tips, worked example, source refs) |
 
-Overview
+### Supported Tutor Presets
 
-This project connects a **Llama 3** brain (via Groq) to **Slack**. It features a "Hybrid Memory" system:
-1.  **Conversational Mode:** Answers general questions intelligently.
-2.  **RAG Mode:** If you add PDF documents to the `docs/` folder, the bot automatically reads them, cites its sources, and provides page numbers for every claim.
+`deep_academic`, `focus_flow`, `lexical_clarity`, `direct_literal`, `scaffolded_mastery`
 
-Prerequisites
+### Limits
 
-* Python 3.10 or higher
-* A Slack Workspace (with Admin rights to create Apps)
-* A Groq API Key (Free tier available)
+- Max upload size: `4 MB` (`4 * 1024 * 1024` bytes)
+- Max extracted text: `30,000` characters
+- Max message length: `4,000` characters
+- Max profile / custom note length: `2,000` characters
+- Max study context length: `6,000` characters
+- Max history turns forwarded to LLM: `10`
+- Max grounding chunks per request: `6`
 
-⚙️ Installation
+## Environment Variables
 
-1.  **Clone or Download this repository.**
-2.  **Create a Virtual Environment** (Recommended to avoid conflicts):
-    ```bash
-    # Windows
-    python -m venv venv
-    venv\Scripts\activate
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `GROQ_API_KEY` | For LLM routes | unset | Groq API key (missing key returns HTTP `503` on LLM endpoints; server still boots) |
+| `GROQ_MODEL` | No | `openai/gpt-oss-20b` | Groq chat model name |
+| `ALLOWED_ORIGINS` | No | `*` | Comma-separated list of allowed CORS origins |
 
-    # Mac/Linux
-    python3 -m venv venv
-    source venv/bin/activate
-    ```
-3.  **Install Dependencies:**
-    ```bash
-    pip install slack_bolt langchain langchain-groq langchain-community langchain-core faiss-cpu sentence-transformers python-dotenv
-    ```
+Local development loads `.env` via `python-dotenv`.
 
- Configuration
+## Local Setup & Run
 
-### 1. The Secrets (`.env`)
-Create a file named `.env` in the root folder and add your keys:
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn api:app --reload --port 8000
+```
 
-```ini
-GROQ_API_KEY=gsk_...
-SLACK_BOT_TOKEN=xoxb-...
-SLACK_APP_TOKEN=xapp-...
-2. The DNA (client_config.json)
-Edit this file to change the bot's personality without touching code.
+## Testing
 
-JSON
+```powershell
+python test_api.py
+```
 
-{
-    "dna_identity": {
-        "ci_name": "LogiBot",
-        "business_name": "LogiCorp",
-        "base_personality": "Professional, Concise, Safety-Focused"
-    },
-    "dna_synapse": {
-        "model": "llama-3.3-70b-versatile"
-    }
- How to Run
-Step 1: Build the Memory (Optional)
-If you have PDFs in the docs/ folder, run this once to teach the AI:
+`test_api.py` runs offline against FastAPI `TestClient` with monkeypatched synapses (requires `httpx`).
 
-python setup_tools.py
-Step 2: Start the Bot
-Run the main engine:
+## Repository Layout
 
-Bash
-
-python slack_bot.py
-You should see: CI Teammate is online and listening to Slack...
-
-Step 3: Chat in Slack
-Mention: @LogiBot Help me with...
-
-DM: Send a direct message to the bot.
-
- Project Structure
-slack_bot.py - The main engine (Connects Slack + AI).
-
-setup_tools.py - The builder (Reads PDFs and creates the memory).
-
-client_config.json - The personality settings.
-
-docs/ - Place your PDF training files here.
-
-faiss_index/ - The database created by the setup tool (do not edit manually).
-
+- `api.py` — FastAPI application
+- `test_api.py` — offline endpoint and validation test suite
+- `requirements.txt` — pinned runtime dependencies
+- `legacy/` — archived Slack/CLI prototype files
