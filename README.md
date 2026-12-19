@@ -1,92 +1,90 @@
+# Oris Study App — Backend
 
+Python & **FastAPI** backend service powering the **Oris Study App**—providing structured AI chat responses, course-management actions, and automated PDF text extraction.
 
-CI Engine: Custom Slack Teammate
+- **Frontend Repo:** [TheTarnished1/paradigm-frontend](https://github.com/TheTarnished1/paradigm-frontend)
+- **Live App:** [paradigm-frontend.vercel.app](https://paradigm-frontend.vercel.app)
 
-A customizable AI agent for Slack that uses RAG (Retrieval-Augmented Generation) to answer questions based on your specific business documents.
+---
 
-![Project Status](https://img.shields.io/badge/Status-Active-success)
-![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
-![AI Model](https://img.shields.io/badge/AI-Llama%203.3-purple)
+## Key Features
 
-Overview
+- **Structured AI Chat (`POST /api/chat`):** Uses LangChain + Groq with JSON-schema structured outputs (`Pydantic`) to return both a conversational study reply and optional typed workspace actions (`ADD_COURSE`, `REMOVE_COURSE`).
+- **PDF & Text Ingestion (`POST /api/upload`):** Accepts uploaded PDF and plain-text files (up to 10 MB), extracts page-by-page text, and returns bounded context ready for LLM queries.
+- **Configurable CORS & Validation:** Enforces request/response validation via Pydantic models and origin allow-listing via `ALLOWED_ORIGINS`.
 
-This project connects a **Llama 3** brain (via Groq) to **Slack**. It features a "Hybrid Memory" system:
-1.  **Conversational Mode:** Answers general questions intelligently.
-2.  **RAG Mode:** If you add PDF documents to the `docs/` folder, the bot automatically reads them, cites its sources, and provides page numbers for every claim.
+---
 
-Prerequisites
+## Tech Stack
 
-* Python 3.10 or higher
-* A Slack Workspace (with Admin rights to create Apps)
-* A Groq API Key (Free tier available)
+- **Backend:** Python 3.10+, FastAPI, Uvicorn, Pydantic
+- **AI & Document Parsing:** LangChain (`langchain-core`, `langchain-groq`), Groq API, PyPDF2
+- **Deployment:** Render / Uvicorn ASGI server
 
-⚙️ Installation
+---
 
-1.  **Clone or Download this repository.**
-2.  **Create a Virtual Environment** (Recommended to avoid conflicts):
-    ```bash
-    # Windows
-    python -m venv venv
-    venv\Scripts\activate
+## API Endpoints
 
-    # Mac/Linux
-    python3 -m venv venv
-    source venv/bin/activate
-    ```
-3.  **Install Dependencies:**
-    ```bash
-    pip install slack_bolt langchain langchain-groq langchain-community langchain-core faiss-cpu sentence-transformers python-dotenv
-    ```
+### `POST /api/chat`
+Accepts a user message, conversation history, and optional workspace/document context; returns a reply and optional structured action.
 
- Configuration
-
-### 1. The Secrets (`.env`)
-Create a file named `.env` in the root folder and add your keys:
-
-```ini
-GROQ_API_KEY=gsk_...
-SLACK_BOT_TOKEN=xoxb-...
-SLACK_APP_TOKEN=xapp-...
-2. The DNA (client_config.json)
-Edit this file to change the bot's personality without touching code.
-
-JSON
-
+```json
 {
-    "dna_identity": {
-        "ci_name": "LogiBot",
-        "business_name": "LogiCorp",
-        "base_personality": "Professional, Concise, Safety-Focused"
-    },
-    "dna_synapse": {
-        "model": "llama-3.3-70b-versatile"
-    }
- How to Run
-Step 1: Build the Memory (Optional)
-If you have PDFs in the docs/ folder, run this once to teach the AI:
+  "message": "Add Algorithms 201 to my courses",
+  "history": [],
+  "context": ""
+}
+```
 
-python setup_tools.py
-Step 2: Start the Bot
-Run the main engine:
+Response:
+```json
+{
+  "reply": "Added Algorithms 201 to your study workspace.",
+  "action": {
+    "type": "ADD_COURSE",
+    "payload": { "name": "Algorithms 201" }
+  }
+}
+```
 
-Bash
+### `POST /api/upload`
+Accepts a `multipart/form-data` `file` upload (`.pdf` or plain text, max 10 MB) and returns extracted text:
 
-python slack_bot.py
-You should see: CI Teammate is online and listening to Slack...
+```json
+{
+  "extracted_text": "..."
+}
+```
 
-Step 3: Chat in Slack
-Mention: @LogiBot Help me with...
+---
 
-DM: Send a direct message to the bot.
+## Local Setup
 
- Project Structure
-slack_bot.py - The main engine (Connects Slack + AI).
+### 1. Create a virtual environment & install dependencies
+```bash
+python -m venv venv
+# Windows
+venv\Scripts\activate
+# macOS / Linux
+source venv/bin/activate
 
-setup_tools.py - The builder (Reads PDFs and creates the memory).
+pip install -r requirements.txt
+```
 
-client_config.json - The personality settings.
+### 2. Configure environment variables
+Create a `.env` file (or export variables):
+```env
+GROQ_API_KEY=your_groq_api_key
+ALLOWED_ORIGINS=http://localhost:5173,https://paradigm-frontend.vercel.app
+USER_PROFILE=Optional custom study profile context
+```
 
-docs/ - Place your PDF training files here.
+### 3. Run the API server
+```bash
+uvicorn api:app --reload --port 8000
+```
 
-faiss_index/ - The database created by the setup tool (do not edit manually).
-
+### 4. Run API tests
+```bash
+python test_api.py
+```
