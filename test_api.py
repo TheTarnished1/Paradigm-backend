@@ -24,6 +24,7 @@ else:
 
 # Clear again after import because ci_project/api.py calls load_dotenv() for local dev
 os.environ.pop("GROQ_API_KEY", None)
+os.environ.pop("DATABASE_URL", None)
 
 client = TestClient(api.app)
 
@@ -81,6 +82,7 @@ body = r.json()
 assert body["status"] == "ok" and body["service"] == "oris-api"
 assert body["model"] == api.DEFAULT_MODEL
 assert body["configured"] is False
+assert body["database_configured"] is False
 
 api.structured_synapse = None
 api.deck_synapse = None
@@ -510,5 +512,344 @@ assert r.status_code == 502 and "boom-secret-key" not in r.text
 os.environ["GROQ_API_KEY"] = "test-key-not-real"
 r = client.get("/api/health")
 assert r.status_code == 200 and r.json()["configured"] is True
+assert r.json()["database_configured"] is False
+
+# 6. Phase 4: Cloud Sync (Neon Postgres) offline tests
+from datetime import datetime, timezone
+
+api._db_connect = None
+r = client.post("/api/workspace/create", json={})
+assert r.status_code == 503 and "database" in r.json()["detail"].lower(), r.text
+
+# CORS preflight allows custom workspace headers
+r = client.options(
+    "/api/workspace",
+    headers={
+        "Origin": "https://example.vercel.app",
+        "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "X-Oris-Workspace-Id, X-Oris-Sync-Token, Content-Type",
+    },
+)
+assert r.status_code == 200 and "access-control-allow-origin" in r.headers
+
+# In-memory fake psycopg v3 connection/cursor
+class FakeDB:
+    def __init__(self):
+        self.workspaces = {}
+        self.courses = []
+        self.progress = []
+        self.mistakes = []
+        self.sources = []
+        self.queries = []
+        self.fail_next = False
+
+
+def _unwrap_val(v):
+    return v.obj if hasattr(v, "obj") else v
+
+
+class FakeCursor:
+    def __init__(self, db):
+        self.db = db
+        self._one = None
+        self._all = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, query, params=()):
+        norm = " ".join(query.split())
+        assert "SELECT *" not in norm.upper(), f"Forbidden SELECT * detected: {norm}"
+        self.db.queries.append(norm)
+        if self.db.fail_next:
+            self.db.fail_next = False
+            raise api.psycopg.OperationalError("postgres://user:secret@host/db down")
+
+        self._one = None
+        self._all = []
+        now = datetime.now(timezone.utc)
+
+        if norm.startswith("INSERT INTO oris_workspaces"):
+            wid, th, lm, cal, ed = params
+            self.db.workspaces[wid] = {
+                "sync_token_hash": th,
+                "learner_meta": _unwrap_val(lm),
+                "calibration": _unwrap_val(cal),
+                "exam_dates": _unwrap_val(ed),
+                "updated_at": now,
+            }
+            self._one = (now,)
+        elif norm.startswith("SELECT sync_token_hash, learner_meta"):
+            wid = params[0]
+            ws = self.db.workspaces.get(wid)
+            if ws:
+                self._one = (
+                    ws["sync_token_hash"],
+                    ws["learner_meta"],
+                    ws["calibration"],
+                    ws["exam_dates"],
+                    ws["updated_at"],
+                )
+        elif norm.startswith("UPDATE oris_workspaces"):
+            lm, cal, ed, wid = params
+            ws = self.db.workspaces[wid]
+            ws["learner_meta"] = _unwrap_val(lm)
+            ws["calibration"] = _unwrap_val(cal)
+            ws["exam_dates"] = _unwrap_val(ed)
+            ws["updated_at"] = now
+            self._one = (now,)
+        elif norm.startswith("DELETE FROM oris_courses"):
+            self.db.courses = [c for c in self.db.courses if c["workspace_id"] != params[0]]
+        elif norm.startswith("DELETE FROM oris_progress"):
+            self.db.progress = [p for p in self.db.progress if p["workspace_id"] != params[0]]
+        elif norm.startswith("DELETE FROM oris_mistakes"):
+            self.db.mistakes = [m for m in self.db.mistakes if m["workspace_id"] != params[0]]
+        elif norm.startswith("DELETE FROM oris_sources"):
+            self.db.sources = [s for s in self.db.sources if s["workspace_id"] != params[0]]
+        elif norm.startswith("INSERT INTO oris_courses"):
+            cid, wid, name, sub, source, topics, created_at = params
+            self.db.courses.append(
+                {
+                    "id": cid,
+                    "workspace_id": wid,
+                    "name": name,
+                    "sub": sub,
+                    "source": source,
+                    "topics": _unwrap_val(topics),
+                    "created_at": created_at or now,
+                }
+            )
+        elif norm.startswith("INSERT INTO oris_progress"):
+            wid, tid, mark, sched, override = params
+            self.db.progress.append(
+                {
+                    "workspace_id": wid,
+                    "topic_id": tid,
+                    "mark_status": mark,
+                    "schedule": _unwrap_val(sched) if sched is not None else None,
+                    "plate_override": _unwrap_val(override) if override is not None else None,
+                }
+            )
+        elif norm.startswith("INSERT INTO oris_mistakes"):
+            mid, wid, cid, cname, tid, ttitle, tag, note, created_at = params
+            self.db.mistakes.append(
+                {
+                    "id": mid,
+                    "workspace_id": wid,
+                    "course_id": cid,
+                    "course_name": cname,
+                    "topic_id": tid,
+                    "topic_title": ttitle,
+                    "tag": tag,
+                    "note": note,
+                    "created_at": created_at or now,
+                }
+            )
+        elif norm.startswith("INSERT INTO oris_sources"):
+            sid, wid, filename, char_count, truncated, chunks, created_at = params
+            self.db.sources.append(
+                {
+                    "id": sid,
+                    "workspace_id": wid,
+                    "filename": filename,
+                    "char_count": char_count,
+                    "truncated": truncated,
+                    "chunks": _unwrap_val(chunks),
+                    "created_at": created_at or now,
+                }
+            )
+        elif norm.startswith("SELECT id, name, sub, source, topics, created_at FROM oris_courses"):
+            wid = params[0]
+            rows = sorted(
+                [c for c in self.db.courses if c["workspace_id"] == wid],
+                key=lambda x: x["created_at"],
+            )
+            self._all = [
+                (c["id"], c["name"], c["sub"], c["source"], c["topics"], c["created_at"])
+                for c in rows
+            ]
+        elif norm.startswith("SELECT topic_id, mark_status, schedule, plate_override FROM oris_progress"):
+            wid = params[0]
+            self._all = [
+                (p["topic_id"], p["mark_status"], p["schedule"], p["plate_override"])
+                for p in self.db.progress
+                if p["workspace_id"] == wid
+            ]
+        elif norm.startswith("SELECT id, course_id, course_name, topic_id, topic_title, tag, note, created_at FROM oris_mistakes"):
+            wid = params[0]
+            rows = sorted(
+                [m for m in self.db.mistakes if m["workspace_id"] == wid],
+                key=lambda x: x["created_at"],
+                reverse=True,
+            )[:120]
+            self._all = [
+                (
+                    m["id"],
+                    m["course_id"],
+                    m["course_name"],
+                    m["topic_id"],
+                    m["topic_title"],
+                    m["tag"],
+                    m["note"],
+                    m["created_at"],
+                )
+                for m in rows
+            ]
+        elif norm.startswith("SELECT id, filename, char_count, truncated, chunks, created_at FROM oris_sources"):
+            wid = params[0]
+            rows = sorted(
+                [s for s in self.db.sources if s["workspace_id"] == wid],
+                key=lambda x: x["created_at"],
+                reverse=True,
+            )[:8]
+            self._all = [
+                (s["id"], s["filename"], s["char_count"], s["truncated"], s["chunks"], s["created_at"])
+                for s in rows
+            ]
+        else:
+            raise AssertionError(f"Unexpected SQL in FakeCursor: {norm}")
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._all
+
+
+class FakeTx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakeConn:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def transaction(self):
+        return FakeTx()
+
+    def cursor(self):
+        return FakeCursor(self.db)
+
+
+fake_db = FakeDB()
+api._db_connect = lambda: FakeConn(fake_db)
+
+initial_snapshot = {
+    "learnerMeta": {"name": "Xavier", "level": "200L"},
+    "calibration": {"preset": "focus_flow", "stance": "socratic"},
+    "examDates": {"phy102": "2027-02-15"},
+    "customCourses": [
+        {
+            "id": "custom-thermo",
+            "name": "MEE 201",
+            "sub": "Thermodynamics",
+            "source": "imported-ai",
+            "topics": [{"id": "t1", "title": "First Law", "concept": "Energy conservation"}],
+            "createdAt": "2026-12-19T12:00:00Z",
+        }
+    ],
+    "marks": {"phy102:01": "got", "mth102:02": "review"},
+    "schedule": {"phy102:01": {"step": 2, "reviews": 3, "nextDueAt": "2026-12-26T00:00:00Z"}},
+    "plateOverrides": {"phy102:01": {"tips": ["Watch signs"]}},
+    "mistakes": [
+        {
+            "id": "m-1",
+            "courseId": "phy102",
+            "courseName": "PHY 102",
+            "topicId": "phy102:01",
+            "topicTitle": "Gauss Law",
+            "tag": "Unit Conversion",
+            "note": "Forgot cm to m",
+            "createdAt": "2026-12-19T14:00:00Z",
+        }
+    ],
+    "pinnedSources": [
+        {
+            "id": "src-1",
+            "filename": "lecture1.pdf",
+            "charCount": 1240,
+            "truncated": False,
+            "chunks": [{"id": "S1", "locator": "p.1", "text": "Electric flux definition."}],
+            "createdAt": "2026-12-19T15:00:00Z",
+        }
+    ],
+}
+
+# Create workspace with full snapshot
+r = client.post("/api/workspace/create", json=initial_snapshot)
+assert r.status_code == 200, r.text
+created = r.json()
+wid = created["workspace_id"]
+token = created["sync_token"]
+assert wid.startswith("ws_") and token.startswith("oris_")
+assert fake_db.workspaces[wid]["sync_token_hash"] != token
+
+auth_headers = {"X-Oris-Workspace-Id": wid, "X-Oris-Sync-Token": token}
+
+# Missing/wrong credentials -> 401
+assert client.get("/api/workspace").status_code == 401
+assert client.get("/api/workspace", headers={"X-Oris-Workspace-Id": wid, "X-Oris-Sync-Token": "wrong"}).status_code == 401
+assert client.get("/api/workspace", headers={"X-Oris-Workspace-Id": "ws_missing", "X-Oris-Sync-Token": token}).status_code == 401
+assert client.put("/api/workspace", headers={"X-Oris-Workspace-Id": wid, "X-Oris-Sync-Token": "wrong"}, json=initial_snapshot).status_code == 401
+
+# GET roundtrip
+r = client.get("/api/workspace", headers=auth_headers)
+assert r.status_code == 200, r.text
+ws_data = r.json()["data"]
+assert ws_data["learnerMeta"] == {"name": "Xavier", "level": "200L"}
+assert ws_data["calibration"]["preset"] == "focus_flow"
+assert ws_data["examDates"] == {"phy102": "2027-02-15"}
+assert ws_data["customCourses"][0]["id"] == "custom-thermo"
+assert ws_data["marks"] == {"phy102:01": "got", "mth102:02": "review"}
+assert ws_data["schedule"]["phy102:01"]["step"] == 2
+assert ws_data["plateOverrides"]["phy102:01"]["tips"] == ["Watch signs"]
+assert ws_data["mistakes"][0]["tag"] == "Unit Conversion"
+assert ws_data["pinnedSources"][0]["filename"] == "lecture1.pdf"
+
+# PUT updates and replaces child rows
+updated_snapshot = {
+    **initial_snapshot,
+    "marks": {"phy102:01": "review"},
+    "mistakes": [],
+    "pinnedSources": [],
+}
+r = client.put("/api/workspace", headers=auth_headers, json=updated_snapshot)
+assert r.status_code == 200 and r.json()["status"] == "synced", r.text
+
+r = client.get("/api/workspace", headers=auth_headers)
+assert r.status_code == 200, r.text
+assert r.json()["data"]["marks"] == {"phy102:01": "review"}
+assert r.json()["data"]["mistakes"] == []
+assert r.json()["data"]["pinnedSources"] == []
+
+# Oversized payload (> 2 MB) -> 413
+oversized = {
+    "learnerMeta": {"blob": "x" * (api.MAX_WORKSPACE_BYTES + 100)},
+}
+assert client.put("/api/workspace", headers=auth_headers, json=oversized).status_code == 413
+
+# Database error -> 502 without leaking connection string/secret
+if api.psycopg is not None:
+    fake_db.fail_next = True
+    r = client.get("/api/workspace", headers=auth_headers)
+    assert r.status_code == 502 and "secret" not in r.text and "postgres://" not in r.text, r.text
+
+# Health reflects database_configured=True when DATABASE_URL is set
+os.environ["DATABASE_URL"] = "postgresql://placeholder"
+r = client.get("/api/health")
+assert r.status_code == 200 and r.json()["database_configured"] is True
 
 print(f"ok ({TARGET_MODULE})")

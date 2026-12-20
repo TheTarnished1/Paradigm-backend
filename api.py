@@ -1,15 +1,27 @@
+import hashlib
+import hmac
 import io
+import json
 import os
 import re
-from typing import Any, List, Literal, Optional, Union
+import secrets
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field, field_validator
 from pypdf import PdfReader
+
+try:
+    import psycopg
+    from psycopg.types.json import Jsonb
+except ImportError:  # pragma: no cover - optional fallback when psycopg is absent
+    psycopg = None
+    Jsonb = None
 
 load_dotenv()
 
@@ -22,6 +34,7 @@ MAX_HISTORY_TURNS = 10
 MAX_GROUNDING_CHUNKS = 6
 MAX_CHUNK_CHARS = 2400
 TARGET_CHUNK_CHARS = 1600
+MAX_WORKSPACE_BYTES = 2_000_000
 ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"}
 DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 
@@ -275,9 +288,22 @@ class CompiledDeckResponse(BaseModel):
     topics: List[CompiledTopic]
 
 
+class WorkspaceSnapshot(BaseModel):
+    learnerMeta: Dict[str, Any] = Field(default_factory=dict)
+    calibration: Dict[str, Any] = Field(default_factory=dict)
+    examDates: Dict[str, str] = Field(default_factory=dict)
+    customCourses: List[Dict[str, Any]] = Field(default_factory=list, max_length=40)
+    marks: Dict[str, str] = Field(default_factory=dict)
+    schedule: Dict[str, Any] = Field(default_factory=dict)
+    plateOverrides: Dict[str, Any] = Field(default_factory=dict)
+    mistakes: List[Dict[str, Any]] = Field(default_factory=list, max_length=150)
+    pinnedSources: List[Dict[str, Any]] = Field(default_factory=list, max_length=10)
+
+
 # Module-level handles stay None until first call (and can be monkeypatched in tests)
 structured_synapse = None
 deck_synapse = None
+_db_connect = None
 
 
 def _build_llm(temperature: float) -> ChatGroq:
@@ -525,6 +551,222 @@ def _build_system_prompt(req: ChatRequest, profile: TutorProfile) -> str:
     return "\n\n".join(sections)
 
 
+def _db_error_classes() -> tuple:
+    if psycopg is not None and hasattr(psycopg, "Error"):
+        return (psycopg.Error,)
+    return ()
+
+
+def _hash_sync_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _wrap_jsonb(value: Any) -> Any:
+    return Jsonb(value) if Jsonb is not None else value
+
+
+def _parse_json_field(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_optional_timestamp(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _iso_timestamp(value: Any) -> str:
+    if value is None:
+        return datetime.now(timezone.utc).isoformat()
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value)
+
+
+def _check_snapshot_size(snapshot: WorkspaceSnapshot) -> None:
+    encoded = json.dumps(snapshot.model_dump(), separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_WORKSPACE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Workspace payload too large (2 MB max).",
+        )
+
+
+def get_db_connection():
+    if _db_connect is not None:
+        return _db_connect()
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        raise HTTPException(
+            status_code=503,
+            detail="Cloud sync database is not configured.",
+        )
+    if psycopg is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Database driver is not available on this server.",
+        )
+    try:
+        return psycopg.connect(db_url, autocommit=False, connect_timeout=8)
+    except _db_error_classes() + (OSError,):
+        raise HTTPException(
+            status_code=502,
+            detail="Database sync temporarily unavailable.",
+        )
+
+
+def _verify_workspace_token(cur, workspace_id: str, sync_token: str) -> tuple:
+    wid = (workspace_id or "").strip()
+    token = (sync_token or "").strip()
+    if not wid or not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid workspace sync credentials.",
+        )
+    cur.execute(
+        """
+        SELECT sync_token_hash, learner_meta, calibration, exam_dates, updated_at
+        FROM oris_workspaces
+        WHERE id = %s
+        """,
+        (wid,),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid workspace sync credentials.",
+        )
+    stored_hash = str(row[0] or "")
+    if not hmac.compare_digest(stored_hash, _hash_sync_token(token)):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid workspace sync credentials.",
+        )
+    return row
+
+
+def _write_workspace_children(cur, workspace_id: str, snapshot: WorkspaceSnapshot) -> None:
+    seen_courses = set()
+    for idx, course in enumerate(snapshot.customCourses, start=1):
+        if not isinstance(course, dict):
+            continue
+        cid = str(course.get("id") or f"course-{idx}").strip() or f"course-{idx}"
+        if cid in seen_courses:
+            continue
+        seen_courses.add(cid)
+        name = str(course.get("name") or "Untitled Course").strip()[:120] or "Untitled Course"
+        sub = str(course.get("sub") or "").strip()[:160]
+        source = str(course.get("source") or "manual").strip()[:40] or "manual"
+        topics = course.get("topics") if isinstance(course.get("topics"), list) else []
+        created_at = _parse_optional_timestamp(course.get("createdAt"))
+        cur.execute(
+            """
+            INSERT INTO oris_courses (id, workspace_id, name, sub, source, topics, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()), NOW())
+            """,
+            (cid, workspace_id, name, sub, source, _wrap_jsonb(topics), created_at),
+        )
+
+    topic_ids = set(snapshot.marks.keys()) | set(snapshot.schedule.keys()) | set(
+        snapshot.plateOverrides.keys()
+    )
+    for topic_id in topic_ids:
+        tid = str(topic_id or "").strip()
+        if not tid:
+            continue
+        mark_status = snapshot.marks.get(topic_id)
+        sched = snapshot.schedule.get(topic_id)
+        override = snapshot.plateOverrides.get(topic_id)
+        cur.execute(
+            """
+            INSERT INTO oris_progress (workspace_id, topic_id, mark_status, schedule, plate_override, updated_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
+            """,
+            (
+                workspace_id,
+                tid,
+                str(mark_status) if mark_status is not None else None,
+                _wrap_jsonb(sched) if sched is not None else None,
+                _wrap_jsonb(override) if override is not None else None,
+            ),
+        )
+
+    seen_mistakes = set()
+    for idx, mistake in enumerate(snapshot.mistakes, start=1):
+        if not isinstance(mistake, dict):
+            continue
+        mid = str(mistake.get("id") or f"mistake-{idx}").strip() or f"mistake-{idx}"
+        if mid in seen_mistakes:
+            continue
+        seen_mistakes.add(mid)
+        created_at = _parse_optional_timestamp(mistake.get("createdAt"))
+        cur.execute(
+            """
+            INSERT INTO oris_mistakes (id, workspace_id, course_id, course_name, topic_id, topic_title, tag, note, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+            """,
+            (
+                mid,
+                workspace_id,
+                str(mistake.get("courseId") or "")[:120],
+                str(mistake.get("courseName") or "")[:120],
+                str(mistake.get("topicId") or "")[:160],
+                str(mistake.get("topicTitle") or "")[:160],
+                str(mistake.get("tag") or "Concept Gap")[:60],
+                str(mistake.get("note") or "")[:240],
+                created_at,
+            ),
+        )
+
+    seen_sources = set()
+    for idx, src in enumerate(snapshot.pinnedSources, start=1):
+        if not isinstance(src, dict):
+            continue
+        sid = str(src.get("id") or f"source-{idx}").strip() or f"source-{idx}"
+        if sid in seen_sources:
+            continue
+        seen_sources.add(sid)
+        chunks = src.get("chunks") if isinstance(src.get("chunks"), list) else []
+        try:
+            char_count = max(0, int(src.get("charCount") or 0))
+        except (TypeError, ValueError):
+            char_count = 0
+        created_at = _parse_optional_timestamp(src.get("createdAt"))
+        cur.execute(
+            """
+            INSERT INTO oris_sources (id, workspace_id, filename, char_count, truncated, chunks, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+            """,
+            (
+                sid,
+                workspace_id,
+                str(src.get("filename") or "source.txt")[:180],
+                char_count,
+                bool(src.get("truncated")),
+                _wrap_jsonb(chunks),
+                created_at,
+            ),
+        )
+
+
 @app.get("/api/health")
 async def health():
     return {
@@ -532,6 +774,7 @@ async def health():
         "service": "oris-api",
         "model": DEFAULT_MODEL,
         "configured": bool(os.environ.get("GROQ_API_KEY")),
+        "database_configured": bool(os.environ.get("DATABASE_URL")),
     }
 
 
@@ -728,3 +971,229 @@ async def compile_notes(req: CompileNotesRequest):
     if len(result["topics"]) > req.max_topics:
         result["topics"] = result["topics"][:req.max_topics]
     return result
+
+
+@app.post("/api/workspace/create")
+def create_workspace(
+    snapshot: WorkspaceSnapshot = Body(default_factory=WorkspaceSnapshot),
+):
+    _check_snapshot_size(snapshot)
+    workspace_id = "ws_" + secrets.token_hex(8)
+    sync_token = "oris_" + secrets.token_urlsafe(24)
+    token_hash = _hash_sync_token(sync_token)
+
+    try:
+        with get_db_connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO oris_workspaces (id, sync_token_hash, learner_meta, calibration, exam_dates, updated_at, created_at)
+                        VALUES (%s, %s, %s, %s, %s, NOW(), NOW())
+                        RETURNING updated_at
+                        """,
+                        (
+                            workspace_id,
+                            token_hash,
+                            _wrap_jsonb(snapshot.learnerMeta),
+                            _wrap_jsonb(snapshot.calibration),
+                            _wrap_jsonb(snapshot.examDates),
+                        ),
+                    )
+                    row = cur.fetchone()
+                    updated_at = _iso_timestamp(row[0] if row else None)
+                    _write_workspace_children(cur, workspace_id, snapshot)
+    except HTTPException:
+        raise
+    except _db_error_classes():
+        raise HTTPException(
+            status_code=502,
+            detail="Database sync temporarily unavailable.",
+        )
+
+    return {
+        "workspace_id": workspace_id,
+        "sync_token": sync_token,
+        "updated_at": updated_at,
+    }
+
+
+@app.get("/api/workspace")
+def get_workspace(
+    x_oris_workspace_id: str = Header(default="", alias="X-Oris-Workspace-Id"),
+    x_oris_sync_token: str = Header(default="", alias="X-Oris-Sync-Token"),
+):
+    workspace_id = (x_oris_workspace_id or "").strip()
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                ws_row = _verify_workspace_token(cur, workspace_id, x_oris_sync_token)
+                learner_meta = _parse_json_field(ws_row[1], {})
+                calibration = _parse_json_field(ws_row[2], {})
+                exam_dates = _parse_json_field(ws_row[3], {})
+                updated_at = _iso_timestamp(ws_row[4])
+
+                cur.execute(
+                    """
+                    SELECT id, name, sub, source, topics, created_at
+                    FROM oris_courses
+                    WHERE workspace_id = %s
+                    ORDER BY created_at ASC
+                    """,
+                    (workspace_id,),
+                )
+                custom_courses = [
+                    {
+                        "id": r[0],
+                        "name": r[1],
+                        "sub": r[2],
+                        "builtin": False,
+                        "source": r[3],
+                        "topics": _parse_json_field(r[4], []),
+                        "createdAt": _iso_timestamp(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                cur.execute(
+                    """
+                    SELECT topic_id, mark_status, schedule, plate_override
+                    FROM oris_progress
+                    WHERE workspace_id = %s
+                    """,
+                    (workspace_id,),
+                )
+                marks: Dict[str, str] = {}
+                schedule: Dict[str, Any] = {}
+                plate_overrides: Dict[str, Any] = {}
+                for r in cur.fetchall():
+                    tid = r[0]
+                    if r[1] is not None:
+                        marks[tid] = r[1]
+                    if r[2] is not None:
+                        schedule[tid] = _parse_json_field(r[2], {})
+                    if r[3] is not None:
+                        plate_overrides[tid] = _parse_json_field(r[3], {})
+
+                cur.execute(
+                    """
+                    SELECT id, course_id, course_name, topic_id, topic_title, tag, note, created_at
+                    FROM oris_mistakes
+                    WHERE workspace_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT 120
+                    """,
+                    (workspace_id,),
+                )
+                mistakes = [
+                    {
+                        "id": r[0],
+                        "courseId": r[1],
+                        "courseName": r[2],
+                        "topicId": r[3],
+                        "topicTitle": r[4],
+                        "tag": r[5],
+                        "note": r[6],
+                        "createdAt": _iso_timestamp(r[7]),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                cur.execute(
+                    """
+                    SELECT id, filename, char_count, truncated, chunks, created_at
+                    FROM oris_sources
+                    WHERE workspace_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT 8
+                    """,
+                    (workspace_id,),
+                )
+                pinned_sources = [
+                    {
+                        "id": r[0],
+                        "filename": r[1],
+                        "charCount": r[2],
+                        "truncated": bool(r[3]),
+                        "chunks": _parse_json_field(r[4], []),
+                        "createdAt": _iso_timestamp(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+    except HTTPException:
+        raise
+    except _db_error_classes():
+        raise HTTPException(
+            status_code=502,
+            detail="Database sync temporarily unavailable.",
+        )
+
+    return {
+        "workspace_id": workspace_id,
+        "updated_at": updated_at,
+        "data": {
+            "learnerMeta": learner_meta,
+            "calibration": calibration,
+            "examDates": exam_dates,
+            "customCourses": custom_courses,
+            "marks": marks,
+            "schedule": schedule,
+            "plateOverrides": plate_overrides,
+            "mistakes": mistakes,
+            "pinnedSources": pinned_sources,
+        },
+    }
+
+
+@app.put("/api/workspace")
+def sync_workspace(
+    snapshot: WorkspaceSnapshot,
+    x_oris_workspace_id: str = Header(default="", alias="X-Oris-Workspace-Id"),
+    x_oris_sync_token: str = Header(default="", alias="X-Oris-Sync-Token"),
+):
+    _check_snapshot_size(snapshot)
+    workspace_id = (x_oris_workspace_id or "").strip()
+
+    try:
+        with get_db_connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _verify_workspace_token(cur, workspace_id, x_oris_sync_token)
+                    cur.execute(
+                        """
+                        UPDATE oris_workspaces
+                        SET learner_meta = %s,
+                            calibration = %s,
+                            exam_dates = %s,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING updated_at
+                        """,
+                        (
+                            _wrap_jsonb(snapshot.learnerMeta),
+                            _wrap_jsonb(snapshot.calibration),
+                            _wrap_jsonb(snapshot.examDates),
+                            workspace_id,
+                        ),
+                    )
+                    row = cur.fetchone()
+                    updated_at = _iso_timestamp(row[0] if row else None)
+
+                    cur.execute("DELETE FROM oris_courses WHERE workspace_id = %s", (workspace_id,))
+                    cur.execute("DELETE FROM oris_progress WHERE workspace_id = %s", (workspace_id,))
+                    cur.execute("DELETE FROM oris_mistakes WHERE workspace_id = %s", (workspace_id,))
+                    cur.execute("DELETE FROM oris_sources WHERE workspace_id = %s", (workspace_id,))
+                    _write_workspace_children(cur, workspace_id, snapshot)
+    except HTTPException:
+        raise
+    except _db_error_classes():
+        raise HTTPException(
+            status_code=502,
+            detail="Database sync temporarily unavailable.",
+        )
+
+    return {
+        "status": "synced",
+        "workspace_id": workspace_id,
+        "updated_at": updated_at,
+    }
