@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import io
@@ -33,7 +34,25 @@ MAX_GROUNDING_CHUNKS = 6
 MAX_CHUNK_CHARS = 2400
 TARGET_CHUNK_CHARS = 1600
 MAX_WORKSPACE_BYTES = 2_000_000
-ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"} | IMAGE_EXTENSIONS
+
+
+def _build_vision_chain() -> List[str]:
+    candidates = [
+        (os.environ.get("GROQ_VISION_MODEL") or "meta-llama/llama-4-scout-17b-16e-instruct").strip(),
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+    ]
+    seen = set()
+    chain: List[str] = []
+    for name in candidates:
+        if name and name not in seen:
+            seen.add(name)
+            chain.append(name)
+    return chain
+
+
+VISION_MODEL_CHAIN = _build_vision_chain()
 
 
 def _build_model_chain() -> List[str]:
@@ -376,11 +395,13 @@ class WorkspaceSnapshot(BaseModel):
 structured_synapse = None
 deck_synapse = None
 stream_synapse = None
+vision_synapse = None
 _db_connect = None
 
 _structured_synapses: Dict[str, Any] = {}
 _deck_synapses: Dict[str, Any] = {}
 _stream_synapses: Dict[str, Any] = {}
+_vision_synapses: Dict[str, Any] = {}
 
 
 def get_chat_model(temperature: float = 0.2, model_name: Optional[str] = None):
@@ -446,6 +467,27 @@ def get_stream_synapse(model_name: Optional[str] = None):
         cached = _build_llm(temperature=0.2, model_name=target)
         _stream_synapses[target] = cached
     return cached
+
+
+def get_vision_synapse(model_name: Optional[str] = None):
+    if vision_synapse is not None:
+        return vision_synapse
+    target = model_name or VISION_MODEL_CHAIN[0]
+    cached = _vision_synapses.get(target)
+    if cached is None:
+        cached = _build_llm(temperature=0.0, model_name=target)
+        _vision_synapses[target] = cached
+    return cached
+
+
+def _detect_image_mime(data: bytes) -> Optional[str]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _escape_tag_delimiters(text: str, tag: str) -> str:
@@ -1282,7 +1324,7 @@ async def upload_file(file: UploadFile = File(...)):
     if not filename or ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Upload a .pdf, .txt, or .md file.",
+            detail="Unsupported file type. Upload a .pdf, .txt, .md, or photo (.png, .jpg, .webp).",
         )
 
     data = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -1346,9 +1388,74 @@ async def upload_file(file: UploadFile = File(...)):
                 status_code=422,
                 detail=(
                     "This PDF has no selectable text (it may be scanned images). "
-                    "Paste text or upload a .txt/.md file."
+                    "Paste text, snap a photo of the page, or upload a .txt/.md file."
                 ),
             )
+    elif ext in IMAGE_EXTENSIONS:
+        mime = _detect_image_mime(data)
+        if not mime:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid image file. Upload a valid PNG, JPEG, or WebP photo.",
+            )
+
+        from langchain_core.messages import HumanMessage
+
+        b64 = base64.b64encode(data).decode("ascii")
+        data_url = f"data:{mime};base64,{b64}"
+        ocr_prompt = (
+            "Transcribe all legible study notes, headings, definitions, bullet points, "
+            "worked examples, and mathematical equations from this notebook or board photo "
+            "in clear reading order. Format equations cleanly (e.g., F = k|q1||q2|/r^2 or "
+            "standard notation). Mark any unreadable words as [illegible] rather than guessing. "
+            "Output ONLY the transcribed study notes with no preamble or commentary."
+        )
+        vision_messages = [
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": ocr_prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]
+            )
+        ]
+
+        models_to_try = [VISION_MODEL_CHAIN[0]] if vision_synapse is not None else VISION_MODEL_CHAIN
+        raw_ocr = ""
+        last_http_exc: Optional[HTTPException] = None
+        for v_model in models_to_try:
+            try:
+                syn = get_vision_synapse(v_model)
+                resp = await _ainvoke_model(syn, vision_messages)
+                candidate = _normalize_whitespace(_chunk_to_text(resp))
+                if candidate:
+                    raw_ocr = candidate
+                    break
+            except HTTPException as exc:
+                last_http_exc = exc
+                break
+            except Exception:
+                continue
+
+        if last_http_exc is not None:
+            raise last_http_exc
+        if not raw_ocr:
+            raise HTTPException(
+                status_code=502,
+                detail="Could not read text from this photo right now. Try a sharper photo or retry.",
+            )
+        if len(raw_ocr.strip()) < 12:
+            raise HTTPException(
+                status_code=422,
+                detail="Very little legible text was found in this photo. Retake in brighter lighting or crop closer.",
+            )
+
+        total_chars = len(raw_ocr)
+        extracted_text = raw_ocr[:MAX_TEXT_CHARS]
+        truncated = total_chars > MAX_TEXT_CHARS
+        page_count = 1
+        chunks = _chunk_text_segments(extracted_text, is_markdown=False)
+        for idx, ch in enumerate(chunks, start=1):
+            ch["locator"] = f"photo.{idx}"
     else:
         if b"\x00" in data:
             raise HTTPException(

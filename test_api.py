@@ -1192,4 +1192,44 @@ r = client.post(
 )
 assert r.status_code == 422, r.text
 
+# Notebook / board photo OCR upload validations & transcription
+# Invalid magic bytes rejected with 400
+assert upload("fake_board.jpg", b"not-a-real-jpeg").status_code == 400
+
+# Valid JPEG header without GROQ_API_KEY returns 503
+prev_groq_key = os.environ.pop("GROQ_API_KEY", None)
+api.vision_synapse = None
+api._vision_synapses.clear()
+fake_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+r = upload("board.jpg", fake_jpeg, "image/jpeg")
+assert r.status_code == 503 and "GROQ_API_KEY" in r.json()["detail"], r.text
+if prev_groq_key is not None:
+    os.environ["GROQ_API_KEY"] = prev_groq_key
+
+# Happy-path PNG photo OCR returns normalized text & photo.1 chunk locator
+class FakeVisionSynapse:
+    def __init__(self, text):
+        self.text = text
+        self.last_messages = None
+
+    async def ainvoke(self, messages):
+        self.last_messages = messages
+        return AIMessage(content=self.text)
+
+fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+fake_vision = FakeVisionSynapse(
+    "Gauss's Law\nFlux Phi_E = Q_enc / epsilon_0\nTrap: Only enclosed charge contributes to net flux."
+)
+api.vision_synapse = fake_vision
+r = upload("whiteboard_notes.png", fake_png, "image/png")
+assert r.status_code == 200, r.text
+photo_json = r.json()
+assert photo_json["filename"] == "whiteboard_notes.png"
+assert photo_json["page_count"] == 1
+assert "Gauss's Law" in photo_json["extracted_text"]
+assert photo_json["chunks"][0]["locator"] == "photo.1"
+assert isinstance(fake_vision.last_messages[0].content, list)
+assert fake_vision.last_messages[0].content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+api.vision_synapse = None
+
 print(f"ok ({TARGET_MODULE})")
