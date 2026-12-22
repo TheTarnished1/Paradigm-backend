@@ -1232,4 +1232,43 @@ assert isinstance(fake_vision.last_messages[0].content, list)
 assert fake_vision.last_messages[0].content[1]["image_url"]["url"].startswith("data:image/png;base64,")
 api.vision_synapse = None
 
+# PowerPoint (.pptx) slide extraction & validation + Direct default stance
+import zipfile as _zipfile
+
+assert api.TutorProfile().stance == "direct"
+
+# Invalid non-zip .pptx rejected with 400
+assert upload("broken.pptx", b"not-a-zip-file").status_code == 400
+
+# Valid 2-slide .pptx extracts slide-indexed chunks (slide.1, slide.2)
+pptx_buf = io.BytesIO()
+with _zipfile.ZipFile(pptx_buf, "w") as zf:
+    zf.writestr(
+        "ppt/slides/slide1.xml",
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody>"
+        "<a:p><a:r><a:t>Thermodynamics First Law</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>Delta U = Q - W</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+    )
+    zf.writestr(
+        "ppt/slides/slide2.xml",
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody>"
+        "<a:p><a:r><a:t>Trap: Work done BY the gas is positive in physics.</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+    )
+
+r = upload("lecture_thermo.pptx", pptx_buf.getvalue())
+assert r.status_code == 200, r.text
+pptx_json = r.json()
+assert pptx_json["filename"] == "lecture_thermo.pptx"
+assert pptx_json["page_count"] == 2
+assert len(pptx_json["chunks"]) == 2
+assert pptx_json["chunks"][0]["locator"] == "slide.1"
+assert pptx_json["chunks"][1]["locator"] == "slide.2"
+assert "Delta U = Q - W" in pptx_json["extracted_text"]
+
 print(f"ok ({TARGET_MODULE})")

@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -35,7 +37,8 @@ MAX_CHUNK_CHARS = 2400
 TARGET_CHUNK_CHARS = 1600
 MAX_WORKSPACE_BYTES = 2_000_000
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
-ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"} | IMAGE_EXTENSIONS
+ALLOWED_EXTENSIONS = {".pdf", ".pptx", ".txt", ".md"} | IMAGE_EXTENSIONS
+MAX_PPTX_XML_BYTES = 12 * 1024 * 1024
 
 
 def _build_vision_chain() -> List[str]:
@@ -243,7 +246,7 @@ class TutorProfile(BaseModel):
     ] = "deep_academic"
     density: Literal["concise", "balanced", "thorough"] = "balanced"
     custom_note: str = Field(default="", max_length=MAX_PROFILE_CHARS)
-    stance: Literal["direct", "guided", "socratic"] = "guided"
+    stance: Literal["direct", "guided", "socratic"] = "direct"
     tone: Literal["natural", "blunt", "warm", "plain", "examiner"] = "natural"
     voice_style: str = Field(default="", max_length=MAX_VOICE_STYLE_CHARS)
     exam_format: Literal["cbt", "theory", "viva"] = "theory"
@@ -488,6 +491,113 @@ def _detect_image_mime(data: bytes) -> Optional[str]:
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+def _extract_xml_paragraphs(xml_bytes: bytes) -> str:
+    root = ET.fromstring(xml_bytes)
+    paragraphs: List[str] = []
+    for elem in root.iter():
+        if elem.tag.endswith("}p") or elem.tag == "p":
+            runs = [
+                (node.text or "")
+                for node in elem.iter()
+                if (node.tag.endswith("}t") or node.tag == "t") and node.text
+            ]
+            line = "".join(runs).strip()
+            if line:
+                paragraphs.append(line)
+    return _normalize_whitespace("\n".join(paragraphs))
+
+
+def _extract_pptx_slides(data: bytes) -> tuple:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="Invalid PowerPoint (.pptx) file.")
+
+    with zf:
+        slide_entries = []
+        notes_map: Dict[int, str] = {}
+        for info in zf.infolist():
+            m_slide = re.match(r"^ppt/slides/slide(\d+)\.xml$", info.filename)
+            if m_slide:
+                slide_entries.append((int(m_slide.group(1)), info))
+                continue
+            m_note = re.match(r"^ppt/notesSlides/notesSlide(\d+)\.xml$", info.filename)
+            if m_note:
+                notes_map[int(m_note.group(1))] = info.filename
+
+        if not slide_entries:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid PowerPoint (.pptx) file — no slides found.",
+            )
+
+        slide_entries.sort(key=lambda item: item[0])
+        total_xml_bytes = sum(info.file_size for _, info in slide_entries)
+        if total_xml_bytes > MAX_PPTX_XML_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="PowerPoint slide content exceeds safe processing limit.",
+            )
+
+        chunks: List[dict] = []
+        text_parts: List[str] = []
+        collected_chars = 0
+        total_chars = 0
+        truncated = False
+
+        for slide_num, info in slide_entries:
+            try:
+                slide_text = _extract_xml_paragraphs(zf.read(info.filename))
+            except ET.ParseError:
+                continue
+
+            note_name = notes_map.get(slide_num)
+            if note_name:
+                try:
+                    note_info = zf.getinfo(note_name)
+                    if note_info.file_size <= 512 * 1024:
+                        note_text = _extract_xml_paragraphs(zf.read(note_name))
+                        if note_text and note_text not in slide_text:
+                            slide_text = (
+                                f"{slide_text}\nSpeaker note: {note_text}".strip()
+                                if slide_text
+                                else note_text
+                            )
+                except (KeyError, ET.ParseError):
+                    pass
+
+            if not slide_text:
+                continue
+            total_chars += len(slide_text)
+
+            if collected_chars >= MAX_TEXT_CHARS:
+                truncated = True
+                continue
+
+            for sub_text in _split_long_block(slide_text, MAX_CHUNK_CHARS):
+                sep_len = 2 if text_parts else 0
+                remaining = MAX_TEXT_CHARS - collected_chars - sep_len
+                if remaining <= 0:
+                    truncated = True
+                    break
+                clipped = sub_text[:remaining]
+                if len(clipped) < len(sub_text):
+                    truncated = True
+                if clipped:
+                    chunk_id = f"S{len(chunks) + 1}"
+                    chunks.append(
+                        {
+                            "id": chunk_id,
+                            "locator": f"slide.{slide_num}",
+                            "text": clipped,
+                        }
+                    )
+                    text_parts.append(clipped)
+                    collected_chars += sep_len + len(clipped)
+
+        return "\n\n".join(text_parts), chunks, len(slide_entries), total_chars, truncated
 
 
 def _escape_tag_delimiters(text: str, tag: str) -> str:
@@ -1324,7 +1434,7 @@ async def upload_file(file: UploadFile = File(...)):
     if not filename or ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Upload a .pdf, .txt, .md, or photo (.png, .jpg, .webp).",
+            detail="Unsupported file type. Upload a .pdf, .pptx, .txt, .md, or photo (.png, .jpg, .webp).",
         )
 
     data = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -1389,6 +1499,16 @@ async def upload_file(file: UploadFile = File(...)):
                 detail=(
                     "This PDF has no selectable text (it may be scanned images). "
                     "Paste text, snap a photo of the page, or upload a .txt/.md file."
+                ),
+            )
+    elif ext == ".pptx":
+        extracted_text, chunks, page_count, total_chars, truncated = _extract_pptx_slides(data)
+        if len(extracted_text.strip()) < 20:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "This PowerPoint deck has no selectable slide text (it may contain only images). "
+                    "Snap a photo of key slides or paste the text directly."
                 ),
             )
     elif ext in IMAGE_EXTENSIONS:
